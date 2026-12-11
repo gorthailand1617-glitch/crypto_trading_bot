@@ -1,6 +1,7 @@
 from __future__ import annotations
 import os
 import json
+import time
 import logging
 import asyncio
 import urllib.request
@@ -33,6 +34,7 @@ class MultiAgentBrain:
         self.deepseek_key = ""
         self.has_ai_key = False
         self.client_type = None
+        self._model_cooldowns: Dict[str, float] = {}
         self.reload_keys()
 
     def reload_keys(self):
@@ -42,30 +44,41 @@ class MultiAgentBrain:
         self.deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip().strip('"').strip("'")
         self.has_ai_key = bool(self.google_key or self.openai_key or self.deepseek_key)
 
+        prev_type = self.client_type
         if self.google_key:
             self.client_type = "google"
-            logger.info("🧠 [MULTI-AGENT AI] Google Gemini Engine Selected.")
+            if prev_type != "google":
+                logger.info("🧠 [MULTI-AGENT AI] Google Gemini Engine Selected.")
         elif self.openai_key:
             self.client_type = "openai"
-            logger.info("🧠 [MULTI-AGENT AI] OpenAI Engine Selected.")
+            if prev_type != "openai":
+                logger.info("🧠 [MULTI-AGENT AI] OpenAI Engine Selected.")
         elif self.deepseek_key:
             self.client_type = "deepseek"
-            logger.info("🧠 [MULTI-AGENT AI] DeepSeek Engine Selected.")
+            if prev_type != "deepseek":
+                logger.info("🧠 [MULTI-AGENT AI] DeepSeek Engine Selected.")
         else:
             self.client_type = None
 
     def _call_gemini_rest(self, prompt: str, system_prompt: str = "") -> Tuple[str, str]:
-        """Direct REST call to Google Gemini with fast model fallback and error parsing."""
+        """Direct REST call to Google Gemini with fast model fallback, cooldowns, and error parsing."""
         key = self.google_key
         custom_model = os.getenv("GEMINI_MODEL", "").strip()
-        default_models = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
+        default_models = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-3.1-flash-lite"]
         models = [custom_model] if custom_model else default_models
+        now = time.time()
+        active_models = [m for m in models if now >= self._model_cooldowns.get(m, 0.0)]
+        if not active_models:
+            next_ready = min(self._model_cooldowns.get(m, now) for m in models)
+            wait_mins = max(1, int((next_ready - now) / 60))
+            return "", f"Gemini AI on cooldown ({wait_mins}m remaining due to quota/region limits)"
+
         full_text = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
         payload = {"contents": [{"parts": [{"text": full_text}]}]}
         data = json.dumps(payload).encode("utf-8")
         last_err = ""
 
-        for model in models:
+        for model in active_models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
             try:
@@ -88,8 +101,16 @@ class MultiAgentBrain:
                 except Exception:
                     pass
                 last_err = f"HTTP {e.code}: {msg}"
+                if e.code == 429:
+                    self._model_cooldowns[model] = time.time() + 1800  # 30m cooldown on quota limit
+                    logger.warning(f"⚠️ [GEMINI {model} QUOTA] {last_err} (cooling down 30m)")
+                    continue
+                if e.code == 400 and "location" in msg.lower():
+                    self._model_cooldowns[model] = time.time() + 86400  # 24h cooldown on region block
+                    logger.warning(f"⚠️ [GEMINI {model} REGION] {last_err} (skipping for 24h)")
+                    continue
                 logger.warning(f"⚠️ [GEMINI {model} FAILED] {last_err}")
-                # Hard fail immediately on auth errors - don't keep user waiting
+                # Hard fail immediately on auth/request errors - don't keep user waiting
                 if e.code in [400, 401, 403]:
                     return "", f"API Error (HTTP {e.code}): {msg}"
             except Exception as e:
