@@ -1748,13 +1748,13 @@ class ScalpingBot:
                     decision_action = "BUY_BREAKOUT"
                     entry_side = "BUY"
                     stop_loss = close_price - (2.5 * latest_atr)
-                    target1 = vwap_val  # Dynamic TP target (VWAP Median Line)
+                    target1 = close_price + (3.0 * latest_atr)
                 elif latest_regime == "IMPULSE_BEAR":
                     # Short momentum breakout
                     decision_action = "SELL_BREAKOUT"
                     entry_side = "SELL"
                     stop_loss = close_price + (2.5 * latest_atr)
-                    target1 = vwap_val  # Dynamic TP target (VWAP Median Line)
+                    target1 = close_price - (3.0 * latest_atr)
             elif latest_regime == "MEAN_REVERSION":
                 # Rebound trade logic (Tightened Filter with EMA 200 trend filter)
                 if close_price <= vwap_lower.iloc[latest_idx] and latest_cmo < cmo_lower_thresh:
@@ -1827,8 +1827,26 @@ class ScalpingBot:
                     if ai_verdict.get("telegram_message"):
                         await self.send_telegram(ai_verdict["telegram_message"])
 
-                # 1. Enforce Daily Circuit Breaker (Capital Preservation)
+                # 1. Enforce Peak Drawdown Kill Switch (12% max drawdown) & Daily Circuit Breaker
                 equity_now = getattr(self, "wallet_total_equity", 0.0) or getattr(self, "available_capital", 10.0)
+                peak_equity = float(self.state_manager.get("peak_equity", 0.0) or 0.0)
+                if equity_now > peak_equity:
+                    peak_equity = equity_now
+                    self.state_manager.set("peak_equity", peak_equity)
+                max_dd_pct = float(os.getenv("MAX_DRAWDOWN_KILL_PCT", "0.12"))
+                if peak_equity > 0 and ((peak_equity - equity_now) / peak_equity) >= max_dd_pct:
+                    dd_pct = ((peak_equity - equity_now) / peak_equity) * 100.0
+                    kill_msg = (
+                        f"🚨 *[KILL SWITCH TRIGGERED - MAX DRAWDOWN]*\n"
+                        f"พอร์ตลดลง `{dd_pct:.2f}%` จากจุดสูงสุด (`${peak_equity:.2f}` ➔ `${equity_now:.2f}`)\n"
+                        f"🛑 ระบบหยุดเปิดออเดอร์และตั้งสถานะเป็น `paused` ชั่วคราว กรุณาตรวจสอบก่อนพิมพ์ `/resume`"
+                    )
+                    self.state_manager.set("bot_status", "paused")
+                    logger.critical(kill_msg)
+                    self.db_manager.log_message("ERROR", kill_msg, "TradingEngine")
+                    await self.send_telegram(kill_msg)
+                    return
+
                 can_trade, breaker_reason = self.profit_allocator.can_trade_today(equity_now)
                 if not can_trade:
                     logger.info(f"⏳ {breaker_reason}")

@@ -1,3 +1,4 @@
+import os
 import math
 import logging
 import traceback
@@ -377,21 +378,20 @@ class OrderManager:
             "calculated_size": min_order_size
         }
 
-    async def calculate_position_size(self, capital: float, entry_price: float, stop_loss_price: float, leverage: int, symbol: str = "BTC/USDT", risk_pct: float = 0.01) -> float:
+    async def calculate_position_size(self, capital: float, entry_price: float, stop_loss_price: float, leverage: int, symbol: str = "BTC/USDT", risk_pct: float = 0.015) -> float:
         """
-        [MODIFIED] Force Minimum Size: Returns the minimum contract size allowed by exchange/spec
-        to accommodate small accounts (e.g. 16 USDT) instead of standard 1% risk allocation.
+        Calculate position size from stop-loss distance:
+          Size = (Equity * %Risk) / |Entry - StopLoss|
+        Clamped to exchange minimum lot size and max notional exposure.
         """
         dry_run = self.state_manager.get("dry_run", True)
         if not dry_run and self.exchange:
-            # Enforce pre-flight balance safety check
             check = await self.validate_pre_flight_balance(symbol, entry_price, leverage)
             if not check["is_safe"]:
                 self.db_manager.log_message("WARNING", f"Pre-flight balance check failed: {check['reason']}", "OrderManager")
                 return 0.0
             min_size = check["calculated_size"]
         else:
-            # Fallback values for dry run based on symbol
             if "BTC" in symbol:
                 min_size = 0.001
             elif "SOL" in symbol:
@@ -401,12 +401,37 @@ class OrderManager:
             else:
                 min_size = 0.01
 
+        sl_distance = abs(entry_price - stop_loss_price)
+        if capital <= 0 or entry_price <= 0 or sl_distance <= 0:
+            return min_size
+
+        raw_size = (capital * risk_pct) / sl_distance
+        # Round to exchange step (same granularity as min_size)
+        step = min_size if min_size > 0 else 0.01
+        sized = max(min_size, math.floor(raw_size / step) * step)
+
+        # Cap by max_notional_exposure
+        max_notional = float(os.getenv("MAX_NOTIONAL_EXPOSURE", "50.0"))
+        max_size_by_notional = math.floor((max_notional / entry_price) / step) * step
+        if max_size_by_notional >= min_size:
+            sized = min(sized, max_size_by_notional)
+
+        # Reject if even minimum size risks more than 3% of capital on SL hit
+        actual_risk_pct = (sized * sl_distance) / capital
+        if actual_risk_pct > 0.03:
+            self.db_manager.log_message(
+                "WARNING",
+                f"[RISK SIZE GUARD] Min size {sized} risks {actual_risk_pct*100:.2f}% (> 3.0%) of ${capital:.2f} at SL dist {sl_distance:.4f}. Aborting.",
+                "OrderManager"
+            )
+            return 0.0
+
         self.db_manager.log_message(
             "INFO",
-            f"[FORCE MINIMUM SIZE] Using minimum contract size {min_size} for {symbol} due to small account size.",
+            f"[SL-BASED SIZING] {symbol}: Equity=${capital:.2f}, Risk={risk_pct*100:.1f}%, SL_Dist={sl_distance:.4f} -> Size={sized:.4f} (Est. risk ${sized*sl_distance:.2f})",
             "OrderManager"
         )
-        return min_size
+        return sized
 
     def calculate_pre_flight_liquidation(self, side: str, entry_price: float, leverage: int) -> float:
         """
@@ -442,11 +467,14 @@ class OrderManager:
             liq_price = self.calculate_liquidation_price(entry_price, current_leverage, side, mmr)
             
             if side == "BUY" or side == "LONG":
-                # For long, Stop Loss must be HIGHER than liquidation price (SL hits first)
-                is_safe = stop_loss_price > liq_price
+                # Require SL to trigger at most halfway to liquidation price
+                sl_dist = entry_price - stop_loss_price
+                liq_dist = entry_price - liq_price
+                is_safe = (stop_loss_price > liq_price) and (liq_dist > 0) and (sl_dist <= 0.5 * liq_dist)
             else:
-                # For short, Stop Loss must be LOWER than liquidation price (SL hits first)
-                is_safe = stop_loss_price < liq_price
+                sl_dist = stop_loss_price - entry_price
+                liq_dist = liq_price - entry_price
+                is_safe = (stop_loss_price < liq_price) and (liq_dist > 0) and (sl_dist <= 0.5 * liq_dist)
                 
             if is_safe:
                 if current_leverage != leverage:
