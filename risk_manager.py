@@ -81,6 +81,47 @@ class RiskManager:
 
         return True, f"Notional value ${notional:.2f} within limit (${self.max_notional_exposure:.2f})."
 
+    CORRELATED_GROUPS = [
+        {"XRP", "SOL", "ADA"},
+    ]
+
+    def validate_correlated_exposure(
+        self,
+        symbol: str,
+        open_positions: List[Dict[str, Any]],
+        max_correlated_positions: int = 1
+    ) -> Tuple[bool, str]:
+        """
+        Enforce correlated asset cap: assets in the same correlation group (e.g. XRP/SOL/ADA)
+        share a single position budget unless adding to the same symbol.
+        """
+        base = symbol.split("/")[0].replace("USDT", "").upper()
+        target_group = next((g for g in self.CORRELATED_GROUPS if base in g), None)
+        if not target_group:
+            return True, "No correlation group restriction."
+
+        active_correlated = []
+        for pos in open_positions or []:
+            contracts = safe_float(pos.get("contracts", pos.get("size", 0.0)), 0.0)
+            if contracts <= 0:
+                continue
+            pos_sym = str(pos.get("symbol", "")).upper()
+            pos_base = pos_sym.split("/")[0].split(":")[0].replace("USDT", "")
+            if pos_base in target_group and pos_base != base:
+                active_correlated.append(pos_base)
+
+        if len(set(active_correlated)) >= max_correlated_positions:
+            reason = (
+                f"🚫 [CORRELATED RISK CAP] Cannot open {symbol}: correlated position(s) "
+                f"{sorted(set(active_correlated))} already active."
+            )
+            if self.db_manager:
+                self.db_manager.log_message("WARNING", reason, "RiskManager")
+            logger.warning(reason)
+            return False, reason
+
+        return True, "Correlated exposure within limits."
+
     def calculate_isolated_margin(self, size: float, entry_price: float, leverage: int) -> float:
         """
         Calculate the allocated isolated margin for a given position.

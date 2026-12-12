@@ -1691,6 +1691,7 @@ class ScalpingBot:
             }
             
             self.db_manager.log_decision(self.symbol, latest_regime, "NONE", "Periodic evaluation tick", close_price, indicators_data)
+            self.db_manager.update_agent_signal_outcomes(self.symbol, close_price)
             
             # Feature extraction for Adaptive ML model
             vol_sma = df['volume'].rolling(window=14).mean().iloc[latest_idx]
@@ -1802,30 +1803,29 @@ class ScalpingBot:
                     decision_action = None  # Block opposite direction entries if currently in position
                     
             if decision_action and entry_side:
-                # 0. Multi-Agent AI Consensus Guard (TradingAgents Engine)
+                # 0. Multi-Agent Council V2 (Shadow Mode by default: logs JSON + 1h/4h/24h outcomes)
+                ai_size_mult = 1.0
                 if getattr(self, "multi_agent_brain", None):
-                    ai_verdict = await self.multi_agent_brain.evaluate_trade(
+                    atr_avg_20 = float(tr.rolling(window=14).mean().tail(20).mean()) if len(tr) >= 20 else float(latest_atr)
+                    tech_metrics = {
+                        "close_price": float(close_price),
+                        "ema200": float(latest_ema200),
+                        "cmo": float(latest_cmo),
+                        "atr": float(latest_atr),
+                        "atr_avg_20": atr_avg_20,
+                        "regime": latest_regime,
+                    }
+                    ai_verdict = await self.multi_agent_brain.evaluate_council_v2(
                         symbol=self.symbol,
                         side=entry_side,
-                        current_price=close_price,
-                        cmo=latest_cmo,
-                        regime=latest_regime,
-                        atr=latest_atr
+                        tech_metrics=tech_metrics,
+                        db_manager=self.db_manager,
                     )
+                    ai_size_mult = float(ai_verdict.get("size_multiplier", 1.0))
                     if not ai_verdict.get("approved", True):
-                        logger.info(f"🛡️ [MULTI-AGENT AI VETO] Trade {entry_side} rejected by AI Council: {ai_verdict.get('reason')}")
-                        self.db_manager.log_message("WARNING", f"Trade rejected by Multi-Agent AI Council: {ai_verdict.get('reason')}", "TradingEngine")
-                        if ai_verdict.get("telegram_message"):
-                            await self.send_telegram(ai_verdict["telegram_message"])
+                        logger.info(f"🛡️ [MULTI-AGENT AI VETO] Trade {entry_side} rejected by Synthesizer: {ai_verdict.get('reason')}")
+                        self.db_manager.log_message("WARNING", f"Trade rejected by Synthesizer: {ai_verdict.get('reason')}", "TradingEngine")
                         return
-                    
-                    # Update confidence if provided by AI
-                    if "confidence" in ai_verdict:
-                        self.last_confidence = ai_verdict["confidence"]
-
-                    # Broadcast AI consensus approval message
-                    if ai_verdict.get("telegram_message"):
-                        await self.send_telegram(ai_verdict["telegram_message"])
 
                 # 1. Enforce Peak Drawdown Kill Switch (12% max drawdown) & Daily Circuit Breaker
                 equity_now = getattr(self, "wallet_total_equity", 0.0) or getattr(self, "available_capital", 10.0)
@@ -1851,6 +1851,25 @@ class ScalpingBot:
                 if not can_trade:
                     logger.info(f"⏳ {breaker_reason}")
                     self.db_manager.log_message("WARNING", breaker_reason, "TradingEngine")
+                    return
+
+                # 1b. Enforce Correlated Asset Risk Cap (XRP/SOL/ADA)
+                open_pos_list = []
+                if not self.dry_run and self.exchange:
+                    try:
+                        open_pos_list = await self.execute_safe_ccxt_call(
+                            self.exchange.fetch_positions, params={'category': 'linear'}
+                        ) or []
+                    except Exception:
+                        open_pos_list = []
+                else:
+                    open_pos_list = [
+                        {"symbol": k, "size": v.get("size", 0.0)}
+                        for k, v in (self.state_manager.get("positions", {}) or {}).items()
+                    ]
+                corr_ok, corr_msg = self.risk_manager.validate_correlated_exposure(self.symbol, open_pos_list)
+                if not corr_ok:
+                    self.db_manager.log_message("WARNING", corr_msg, "TradingEngine")
                     return
 
                 # 2. Microstructure Edge: Orderbook Imbalance (OBI) Filter
@@ -1892,9 +1911,11 @@ class ScalpingBot:
                     self.db_manager.log_message("WARNING", f"❌ [ORDER REJECTED] {guard['reason']}", "TradingEngine")
                     return  # ระงับการเทรดไม้นั้นทันทีอย่างปลอดภัย
                     
-                # Calculate size based on 1% equity risk (dynamically fetched from exchange if live)
+                # Calculate size based on equity risk and apply Synthesizer multiplier (1.0 in Shadow Mode)
                 capital = await self.get_available_balance()
                 position_size = await self.order_manager.calculate_position_size(capital, close_price, stop_loss, final_leverage, self.symbol)
+                if ai_size_mult < 1.0 and position_size > 0:
+                    position_size = round(position_size * ai_size_mult, 4)
                 
                 if position_size <= 0:
                     self.db_manager.log_message("ERROR", "Calculated position size is 0. Aborting entry.", "TradingEngine")
@@ -2128,6 +2149,30 @@ class ScalpingBot:
                     pos_data["size"] = exchange_size
                     if entry_px > 0:
                         pos_data["entry_price"] = entry_px
+
+                    # Hard Time Stop (default 24h) to prevent multi-day hanging positions
+                    max_hold_hours = float(os.getenv("MAX_HOLD_HOURS", "24.0"))
+                    entry_ts = float(pos_data.get("entry_time", time.time()) or time.time())
+                    held_hours = (time.time() - entry_ts) / 3600.0
+                    if held_hours >= max_hold_hours:
+                        close_side = "sell" if pos_data.get("side", "BUY").upper() == "BUY" else "buy"
+                        symbol_futures = self.symbol.replace('/', '').split(':')[0]
+                        logger.warning(f"⏰ [HARD TIME STOP] {self.symbol} held {held_hours:.1f}h >= {max_hold_hours:.1f}h. Closing Market!")
+                        try:
+                            await self.exchange.create_order(
+                                symbol=symbol_futures,
+                                type="market",
+                                side=close_side,
+                                amount=exchange_size,
+                                params={"category": "linear", "reduceOnly": True}
+                            )
+                            await self.send_telegram(
+                                f"⏰ *[HARD TIME STOP]* ปิด `{self.symbol}` อัตโนมัติหลังถือครบ `{held_hours:.1f}` ชม. เพื่อป้องกันการถูกลากยาว"
+                            )
+                            self.state_manager.clear_active_position()
+                            return
+                        except Exception as ts_err:
+                            logger.error(f"Failed Hard Time Stop close: {ts_err}")
 
                     # Place Native Maker TP if not placed yet
                     if not pos_data.get("tp_order_placed", False) and not pos_data.get("target1_hit", False):
@@ -2615,6 +2660,58 @@ class ScalpingBot:
                     await self.check_active_positions()
             await asyncio.sleep(1.0)
 
+    async def reconcile_exchange_positions(self) -> None:
+        """
+        Startup Exchange Truth Sync: fetch live Bybit positions on boot, reconcile local state,
+        and immediately attach native exchange SL if any open position is unprotected.
+        """
+        if self.dry_run or not self.exchange:
+            return
+        try:
+            live_positions = await self.execute_safe_ccxt_call(
+                self.exchange.fetch_positions, params={'category': 'linear'}
+            ) or []
+            state_positions = self.state_manager.get("positions", {}) or {}
+            synced_count = 0
+            for pos in live_positions:
+                contracts = float(pos.get("contracts", 0.0) or 0.0)
+                if contracts <= 0:
+                    continue
+                raw_sym = str(pos.get("symbol", "")).split(":")[0]
+                norm_sym = raw_sym if "/" in raw_sym else raw_sym.replace("USDT", "/USDT")
+                side_raw = str(pos.get("side", "long")).upper()
+                side = "BUY" if side_raw in ["LONG", "BUY"] else "SELL"
+                entry_px = float(pos.get("entryPrice", 0.0) or 0.0)
+                info = pos.get("info", {}) if isinstance(pos.get("info"), dict) else {}
+                sl_val = float(pos.get("stopLoss") or info.get("stopLoss") or 0.0)
+
+                if norm_sym not in state_positions or state_positions[norm_sym].get("size", 0.0) == 0:
+                    state_positions[norm_sym] = {
+                        "symbol": norm_sym,
+                        "side": side,
+                        "entry_price": entry_px,
+                        "size": contracts,
+                        "remaining_size": contracts,
+                        "is_filled": True,
+                        "entry_time": float(pos.get("timestamp") or time.time() * 1000) / 1000.0,
+                        "tp_order_placed": False,
+                        "target1_hit": False,
+                    }
+                    synced_count += 1
+
+                if sl_val <= 0 and entry_px > 0:
+                    logger.warning(f"🚨 [STARTUP SL GUARD] {norm_sym} open on Bybit with NO Stop Loss! Attaching native SL now.")
+                    await self.sync_native_exchange_tpsl(norm_sym, side, entry_px, contracts)
+                    await self.send_telegram(
+                        f"🛡️ *[STARTUP SL GUARD]* พบ Position `{norm_sym}` เปิดค้างบน Bybit โดยไม่มี SL — ระบบตั้ง Native SL ให้ทันทีแล้ว"
+                    )
+
+            if synced_count > 0:
+                self.state_manager.set("positions", state_positions)
+                logger.info(f"🔄 [EXCHANGE TRUTH SYNC] Reconciled {synced_count} live position(s) from Bybit.")
+        except Exception as e:
+            logger.warning(f"⚠️ [EXCHANGE TRUTH SYNC FAILED] {e}")
+
     async def start(self) -> None:
         """Run engine loops concurrently."""
         # Setup exchange client inside the running event loop
@@ -2650,6 +2747,7 @@ class ScalpingBot:
         self.order_manager.exchange = self.exchange
         self.risk_manager.exchange = self.exchange
         await self.get_available_balance()
+        await self.reconcile_exchange_positions()
         await self.check_bybit_api_key_expiry(force=True)
         self.recalculate_stats()
         self.db_manager.log_message("INFO", f"Scalping Bot {BOT_VERSION} initialized. Symbol: {self.symbol}, Timeframe: {self.timeframe}, Dry Run: {self.dry_run}", "TradingEngine")

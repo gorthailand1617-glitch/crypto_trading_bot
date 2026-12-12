@@ -71,7 +71,29 @@ class DBManager:
                 total_vault REAL
             )
         """)
-        
+
+        # Shadow Mode Multi-Agent Signals Table (for Weekly Evaluator & Ablation)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS agent_signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL,
+                symbol TEXT,
+                strategy_side TEXT,
+                regime TEXT,
+                entry_price REAL,
+                shadow_mode INTEGER,
+                synthesizer_decision TEXT,
+                synthesizer_bias TEXT,
+                size_multiplier REAL,
+                agents_json TEXT,
+                synthesizer_json TEXT,
+                price_1h REAL,
+                price_4h REAL,
+                price_24h REAL,
+                realized_pnl REAL
+            )
+        """)
+
         conn.commit()
         conn.close()
 
@@ -194,6 +216,54 @@ class DBManager:
         logs = [dict(row) for row in rows]
         conn.close()
         return logs
+
+    def log_agent_signal(
+        self,
+        symbol: str,
+        strategy_side: str,
+        regime: str,
+        entry_price: float,
+        shadow_mode: bool,
+        synthesizer_out: Dict[str, Any],
+        agents_out: Dict[str, Any],
+    ) -> None:
+        """Persist Shadow Mode / Live Multi-Agent Council outputs for weekly ablation."""
+        query = """
+            INSERT INTO agent_signals (
+                timestamp, symbol, strategy_side, regime, entry_price, shadow_mode,
+                synthesizer_decision, synthesizer_bias, size_multiplier, agents_json, synthesizer_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        params = (
+            time.time(),
+            symbol,
+            strategy_side,
+            regime,
+            entry_price,
+            1 if shadow_mode else 0,
+            synthesizer_out.get("decision_on_strategy_signal", "no_signal"),
+            synthesizer_out.get("bias", "neutral"),
+            float(synthesizer_out.get("size_multiplier", 0.0)),
+            json.dumps(agents_out, ensure_ascii=False),
+            json.dumps(synthesizer_out, ensure_ascii=False),
+        )
+        self.queue.put((query, params))
+
+    def update_agent_signal_outcomes(self, symbol: str, current_price: float) -> None:
+        """Backfill +1h, +4h, +24h actual prices on logged agent_signals."""
+        if current_price <= 0:
+            return
+        now = time.time()
+        clean_sym = symbol.replace("/", "").split(":")[0].upper()
+        for col, secs in (("price_1h", 3600), ("price_4h", 14400), ("price_24h", 86400)):
+            query = f"""
+                UPDATE agent_signals
+                SET {col} = ?
+                WHERE {col} IS NULL
+                  AND (symbol = ? OR symbol = ?)
+                  AND (? - timestamp) >= ?
+            """
+            self.queue.put((query, (current_price, symbol, clean_sym, now, secs)))
 
     def shutdown(self) -> None:
         """Close DB queue and wait for the worker to terminate."""

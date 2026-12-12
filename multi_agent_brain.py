@@ -9,6 +9,15 @@ import urllib.error
 from typing import Dict, Any, Tuple, List, Optional
 from datetime import datetime
 
+from agents.schemas import (
+    COMMON_AGENT_RULES,
+    neutral_fallback,
+    utc_now_iso,
+    validate_agent_output,
+    validate_synthesizer_output,
+)
+from agents.data_collectors import DataCollectorSuite
+
 logger = logging.getLogger("TradingEngine")
 
 class MultiAgentBrain:
@@ -35,6 +44,7 @@ class MultiAgentBrain:
         self.has_ai_key = False
         self.client_type = None
         self._model_cooldowns: Dict[str, float] = {}
+        self.collectors = DataCollectorSuite()
         self.reload_keys()
 
     def reload_keys(self):
@@ -290,6 +300,179 @@ Output EXACT JSON format only:
                 "summary": "Technical entry validated.",
                 "telegram_message": ""
             }
+
+    @staticmethod
+    def _parse_json_block(raw_resp: str) -> Optional[Dict[str, Any]]:
+        if not raw_resp:
+            return None
+        try:
+            cleaned = raw_resp.strip()
+            if "```json" in cleaned:
+                cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
+            elif "```" in cleaned:
+                cleaned = cleaned.split("```", 1)[1].split("```", 1)[0].strip()
+            parsed = json.loads(cleaned)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    async def _run_json_agent(self, agent_name: str, symbol: str, role_prompt: str, data_bundle: Dict[str, Any]) -> Dict[str, Any]:
+        if not data_bundle.get("data_ok", False):
+            return neutral_fallback(agent_name, symbol, data_bundle.get("reason", "Data unavailable"), data_ok=False)
+        if data_bundle.get("prompt_injection_suspected"):
+            return neutral_fallback(agent_name, symbol, "Prompt injection detected in external feed.", data_ok=False, flags=["prompt_injection_suspected"])
+
+        prompt = (
+            f"{role_prompt}\n\n"
+            f"ข้อมูลจริงที่ดึงได้ (ห้ามแต่งเพิ่ม):\n"
+            f"{json.dumps(data_bundle, ensure_ascii=False)}"
+        )
+        raw, err = await self._call_llm(prompt, COMMON_AGENT_RULES)
+        parsed = self._parse_json_block(raw)
+        if not parsed:
+            return neutral_fallback(agent_name, symbol, f"Agent LLM unavailable: {err or 'invalid JSON'}", data_ok=False)
+        return validate_agent_output(parsed, agent_name, symbol)
+
+    async def evaluate_council_v2(
+        self,
+        symbol: str,
+        side: str,
+        tech_metrics: Dict[str, Any],
+        db_manager: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        Evidence-based 6-Agent + Synthesizer pipeline with Shadow Mode logging.
+        When AGENT_SHADOW_MODE=true (default), logs full JSON & outcomes without altering live orders.
+        """
+        shadow_mode = os.getenv("AGENT_SHADOW_MODE", "true").lower() != "false"
+        clean_sym = symbol.replace("/", "").split(":")[0].upper()
+        self.reload_keys()
+
+        collected = await self.collectors.collect_all(symbol, tech_metrics=tech_metrics)
+        tech_agent = collected["technical"]
+        onchain_agent = neutral_fallback("OnChainWhaleAgent", clean_sym, collected["onchain"].get("reason", "No on-chain API"), data_ok=False)
+
+        if not self.has_ai_key:
+            agents_out = {
+                "derivatives": neutral_fallback("DerivativesAgent", clean_sym, "No AI key", data_ok=False),
+                "onchain": onchain_agent,
+                "smart_money": neutral_fallback("SmartMoneyAgent", clean_sym, "No AI key", data_ok=False),
+                "news": neutral_fallback("NewsSentimentAgent", clean_sym, "No AI key", data_ok=False),
+                "macro": neutral_fallback("MacroAgent", clean_sym, "No AI key", data_ok=False),
+                "technical": tech_agent,
+            }
+            syn_out = validate_synthesizer_output({
+                "symbol": clean_sym,
+                "timestamp": utc_now_iso(),
+                "regime": tech_agent.get("regime", "range"),
+                "decision_on_strategy_signal": "no_signal",
+                "bias": "neutral",
+                "confidence": 0.0,
+                "size_multiplier": 0.0,
+                "agents_used": ["TechnicalRegimeAgent"],
+                "agents_excluded": ["DerivativesAgent", "OnChainWhaleAgent", "SmartMoneyAgent", "NewsSentimentAgent", "MacroAgent"],
+                "key_reasons": ["AI key not configured; technical-only mode."],
+                "invalidation": "N/A",
+            }, clean_sym)
+            if db_manager:
+                db_manager.log_agent_signal(clean_sym, side, tech_agent.get("regime", "range"), float(tech_metrics.get("close_price", 0.0)), shadow_mode, syn_out, agents_out)
+            return {"approved": True, "size_multiplier": 1.0, "shadow_mode": shadow_mode, "synthesizer": syn_out, "telegram_message": ""}
+
+        deriv_task = self._run_json_agent(
+            "DerivativesAgent", clean_sym,
+            f"วิเคราะห์อนุพันธ์ {clean_sym}: ประเมิน crowding (long|short|balanced) และ cascade_risk (low|med|high) ต้องมี >=2 ตัวชี้วัดสอดคล้องจึง confidence > 0.5",
+            collected["derivatives"]
+        )
+        smart_task = self._run_json_agent(
+            "SmartMoneyAgent", clean_sym,
+            f"ติดตามตำแหน่งเทรดเดอร์ top ของ {clean_sym}: ประเมิน consensus (long|short|split|none)",
+            collected["smart_money"]
+        )
+        news_task = self._run_json_agent(
+            "NewsSentimentAgent", clean_sym,
+            f"ตรวจข่าวและ Fear&Greed ของ {clean_sym} ใน 24 ชม.: แยกเหตุการณ์จริงจากข่าวลือ ใส่ high_impact_event ถ้ามีข่าวร้ายแรง",
+            collected["news"]
+        )
+        macro_task = self._run_json_agent(
+            "MacroAgent", clean_sym,
+            "ประเมินปัจจัยมหภาค (FOMC/CPI/NFP/BTC risk-on-off): ห้ามทำนายตัวเลข ถ้ามีเหตุการณ์ใน 2 ชม. ใส่ flag event_window",
+            collected["macro"]
+        )
+        deriv_out, smart_out, news_out, macro_out = await asyncio.gather(deriv_task, smart_task, news_task, macro_task)
+
+        agents_out = {
+            "derivatives": deriv_out,
+            "onchain": onchain_agent,
+            "smart_money": smart_out,
+            "news": news_out,
+            "macro": macro_out,
+            "technical": tech_agent,
+        }
+
+        valid_agents = [k for k, v in agents_out.items() if v.get("data_ok") and not v.get("stale")]
+        excluded_agents = [k for k in agents_out if k not in valid_agents]
+        all_flags = [f for v in agents_out.values() for f in v.get("flags", [])]
+
+        if len(valid_agents) < 3 or "high_impact_event" in all_flags or "event_window" in all_flags:
+            syn_out = validate_synthesizer_output({
+                "symbol": clean_sym,
+                "timestamp": utc_now_iso(),
+                "regime": tech_agent.get("regime", "range"),
+                "decision_on_strategy_signal": "veto" if ("high_impact_event" in all_flags or "event_window" in all_flags) else "no_signal",
+                "bias": "neutral",
+                "confidence": 0.0,
+                "size_multiplier": 0.0,
+                "agents_used": valid_agents,
+                "agents_excluded": excluded_agents,
+                "key_reasons": [f"Hard rule triggered: valid_agents={len(valid_agents)}, flags={all_flags}"],
+                "invalidation": "Sufficient valid agents (>=3) without high-impact event flags.",
+                "flags": all_flags,
+            }, clean_sym)
+        else:
+            syn_prompt = (
+                f"คุณคือ Synthesizer สำหรับ {clean_sym} (สัญญาณจากกลยุทธ์หลัก={side}).\n"
+                f"กติกา: 1) ตอบ JSON ตาม Schema เท่านั้น 2) ใช้ size_multiplier ได้เฉพาะ 0, 0.5, หรือ 1.0 เท่านั้น "
+                f"3) ถ้า Agent น้ำหนักสูงขัดกันให้ decision_on_strategy_signal='no_signal' และ size_multiplier=0\n"
+                f"Agent Outputs:\n{json.dumps(agents_out, ensure_ascii=False)}"
+            )
+            raw_syn, _ = await self._call_llm(syn_prompt, COMMON_AGENT_RULES)
+            parsed_syn = self._parse_json_block(raw_syn)
+            syn_out = validate_synthesizer_output(parsed_syn or {
+                "symbol": clean_sym,
+                "regime": tech_agent.get("regime", "range"),
+                "decision_on_strategy_signal": "no_signal",
+                "size_multiplier": 0.0,
+                "agents_used": valid_agents,
+                "agents_excluded": excluded_agents,
+                "key_reasons": ["Synthesizer LLM unavailable; no_signal fallback."],
+            }, clean_sym)
+
+        if db_manager:
+            db_manager.log_agent_signal(
+                clean_sym, side, tech_agent.get("regime", "range"),
+                float(tech_metrics.get("close_price", 0.0)), shadow_mode, syn_out, agents_out
+            )
+
+        if shadow_mode:
+            return {
+                "approved": True,
+                "size_multiplier": 1.0,
+                "shadow_mode": True,
+                "synthesizer": syn_out,
+                "reason": f"[SHADOW MODE] Syn={syn_out['decision_on_strategy_signal']} (mult={syn_out['size_multiplier']})",
+                "telegram_message": "",
+            }
+
+        decision = syn_out["decision_on_strategy_signal"]
+        approved = decision in {"confirm", "reduce"} and syn_out["size_multiplier"] > 0.0
+        return {
+            "approved": approved,
+            "size_multiplier": syn_out["size_multiplier"] if approved else 0.0,
+            "shadow_mode": False,
+            "synthesizer": syn_out,
+            "reason": "; ".join(syn_out.get("key_reasons", [])) or decision,
+            "telegram_message": "",
+        }
 
     async def on_demand_analysis(self, symbol: str, current_price: float, cmo: float, regime: str) -> str:
         """Called when user types /analyze or /ai in Telegram."""
