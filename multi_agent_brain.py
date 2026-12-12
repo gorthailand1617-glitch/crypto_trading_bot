@@ -48,7 +48,7 @@ class MultiAgentBrain:
         self.reload_keys()
 
     def reload_keys(self):
-        """Re-read environment variables in case keys were added or updated on Render."""
+        """Re-read environment variables in case keys were added or updated."""
         self.google_key = os.getenv("GOOGLE_API_KEY", "").strip().strip('"').strip("'")
         self.openai_key = os.getenv("OPENAI_API_KEY", "").strip().strip('"').strip("'")
         self.deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip().strip('"').strip("'")
@@ -480,11 +480,11 @@ Output EXACT JSON format only:
         if not self.has_ai_key:
             return (
                 "⚠️ *[Multi-Agent AI อยู่ในสถานะ Standby]*\n"
-                "ยังไม่พบคีย์ AI บนระบบ Render ครับ\n\n"
+                "ยังไม่พบคีย์ AI ในไฟล์ `.env` ครับ\n\n"
                 "💡 *วิธีเปิดใช้งาน:*\n"
-                "ไปที่ Render ➔ เมนู Environment ➔ กดปุ่ม `+ Add Environment Variable`\n"
-                "• Key: `GOOGLE_API_KEY`\n"
-                "• Value: วางคีย์ Gemini ของคุณ แล้วกด Save Changes ครับ"
+                "เพิ่มตัวแปรในไฟล์ `.env` บนเครื่อง Server:\n"
+                "• `GOOGLE_API_KEY=คีย์_Gemini_ของคุณ`\n"
+                "แล้วรีสตาร์ทบริการ `alphascalp-bot` ครับ"
             )
 
         prompt = f"""
@@ -504,7 +504,7 @@ Provide a concise Thai summary for Telegram with bold emojis. Max 200 words.
             return (
                 f"❌ *[ไม่สามารถติดต่อสมอง AI ได้]*\n"
                 f"• *สาเหตุ:* `{err}`\n\n"
-                f"💡 กรุณาตรวจสอบว่าคีย์ `GOOGLE_API_KEY` บน Render ถูกต้องและไม่มีเว้นวรรคส่วนเกินครับ"
+                f"💡 กรุณาตรวจสอบว่าคีย์ `GOOGLE_API_KEY` ใน `.env` ถูกต้องและไม่มีเว้นวรรคส่วนเกินครับ"
             )
 
         header = f"🧙‍♂️ *[รายงานสดจากสภา AI TradingAgents]*\n━━━━━━━━━━━━━━━━━━\n"
@@ -522,9 +522,9 @@ Provide a concise Thai summary for Telegram with bold emojis. Max 200 words.
                 "error": "No AI Key configured",
                 "telegram_message": (
                     "⚠️ *[Multi-Agent AI อยู่ในสถานะ Standby]*\n"
-                    "ยังไม่พบคีย์ AI บนระบบ Render ครับ\n\n"
+                    "ยังไม่พบคีย์ AI ในไฟล์ `.env` ครับ\n\n"
                     "💡 *วิธีเปิดใช้งาน:*\n"
-                    "ไปที่ Render ➔ เมนู Environment ➔ ใส่ `GOOGLE_API_KEY` แล้วลองอีกครั้งครับ"
+                    "เพิ่ม `GOOGLE_API_KEY` ในไฟล์ `.env` บน Server แล้วลองอีกครั้งครับ"
                 )
             }
 
@@ -711,7 +711,7 @@ Return EXACT JSON ONLY (no other markdown or extra text):
             return {
                 "has_signal": False,
                 "error": "No AI Key configured",
-                "telegram_message": "⚠️ ยังไม่พบคีย์ AI บนระบบ Render ครับ กรุณาตั้งค่า `GOOGLE_API_KEY` ก่อนครับ"
+                "telegram_message": "⚠️ ยังไม่พบคีย์ AI ในไฟล์ `.env` ครับ กรุณาตั้งค่า `GOOGLE_API_KEY` ก่อนครับ"
             }
 
         if not candidates:

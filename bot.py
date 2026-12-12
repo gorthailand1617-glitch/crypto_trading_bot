@@ -1078,7 +1078,7 @@ class ScalpingBot:
         except Exception:
             formatted_logs = "`ไม่พบบันทึกประวัติล่าสุด`"
 
-        ai_engine = "Standby (รอใส่คีย์บน Render)"
+        ai_engine = "Standby (รอใส่คีย์ AI ใน .env)"
         if getattr(self, "multi_agent_brain", None) and self.multi_agent_brain.has_ai_key:
             ai_engine = f"🟢 Active ({self.multi_agent_brain.client_type.upper()})"
 
@@ -1275,8 +1275,8 @@ class ScalpingBot:
             "🛠️ *วิธีแก้ไข (ใช้เวลา 1 นาที):*\n"
             "1. เข้าแอป/เว็บ **Bybit** ➔ เมนู **API Management** ➔ กด **Create New Key**\n"
             "2. เปิดสิทธิ์ **Unified Trading (Read-Write)** (และ Read-Only สำหรับ Wallet)\n"
-            "3. นำ `API Key` และ `API Secret` ใหม่ไปอัปเดตในหน้า **Render ➔ Environment** (`BYBIT_API_KEY` / `BYBIT_API_SECRET`)\n"
-            "4. กด **Save Changes** เพื่อให้บอทกลับมาเทรดต่ออัตโนมัติครับ"
+            "3. นำ `API Key` และ `API Secret` ใหม่ไปอัปเดตในไฟล์ `.env` บนเครื่อง Server (`BYBIT_API_KEY` / `BYBIT_API_SECRET`)\n"
+            "4. รีสตาร์ทบริการ `alphascalp-bot` เพื่อให้บอทกลับมาเทรดต่ออัตโนมัติครับ"
         )
         await self.send_telegram(msg)
 
@@ -1316,7 +1316,7 @@ class ScalpingBot:
                         "━━━━━━━━━━━━━━━━━━\n"
                         f"• *เวลาที่เหลือ:* ประมาณ `{days_left:.1f} วัน`\n"
                         f"• *วันหมดอายุ:* `{expired_at_str}`\n"
-                        "💡 กรุณาเตรียมสร้าง API Key ใหม่บน Bybit และอัปเดตบน Render ก่อนหมดอายุ เพื่อไม่ให้บอทหยุดชะงักครับ"
+                        "💡 กรุณาเตรียมสร้าง API Key ใหม่บน Bybit และอัปเดตใน `.env` ก่อนหมดอายุ เพื่อไม่ให้บอทหยุดชะงักครับ"
                     )
         except Exception as e:
             if self.is_bybit_auth_or_expired_error(e):
@@ -2771,7 +2771,7 @@ class ScalpingBot:
         telegram_task = asyncio.create_task(self.telegram_polling_loop())
         radar_task = asyncio.create_task(self.binance_th_radar_loop())
 
-        # Start Healthcheck Web Server for Cloud / Render if PORT is provided
+        # Start Healthcheck Web Server if PORT is provided
         http_runner = None
         port_env = os.getenv("PORT")
         if port_env:
@@ -2799,7 +2799,7 @@ class ScalpingBot:
                 async def handle_test_tg(request):
                     chat_id = getattr(self, 'telegram_chat_id', '')
                     if chat_id:
-                        await self.reply_to_telegram(int(chat_id), "🔔 *[Render Cloud System Active]* ระบบเชื่อมต่อกับ Telegram เรียบร้อย พร้อมรับคำสั่ง /scan และ /autohunt ครับ!")
+                        await self.reply_to_telegram(int(chat_id), "🔔 *[Cloud System Active]* ระบบเชื่อมต่อกับ Telegram เรียบร้อย พร้อมรับคำสั่ง /scan และ /autohunt ครับ!")
                         return web.Response(text=f"Test message dispatched to {chat_id}", content_type="text/plain")
                     return web.Response(text="TELEGRAM_CHAT_ID not configured", content_type="text/plain")
 
@@ -2812,7 +2812,7 @@ class ScalpingBot:
                 await http_runner.setup()
                 site = web.TCPSite(http_runner, "0.0.0.0", int(port_env))
                 await site.start()
-                self.db_manager.log_message("INFO", f"Render Health Check HTTP server running on 0.0.0.0:{port_env}", "TradingEngine")
+                self.db_manager.log_message("INFO", f"Cloud Health Check HTTP server running on 0.0.0.0:{port_env}", "TradingEngine")
                 print(f"[INFO] Cloud Healthcheck HTTP server listening on port {port_env}")
             except Exception as e:
                 self.db_manager.log_message("WARNING", f"Failed to start healthcheck server: {e}", "TradingEngine")
