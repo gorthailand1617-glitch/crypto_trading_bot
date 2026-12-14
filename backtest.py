@@ -179,15 +179,132 @@ def run_backtest(
     }
 
 
+def run_trend_backtest(
+    df: pd.DataFrame,
+    sl_atr_mult: float = 1.5,
+    tp_atr_mult: float = 3.0,
+    cmo_pullback: float = 20.0,
+    initial_equity: float = 100.0,
+    risk_pct: float = 0.01,
+    fee_roundtrip_pct: float = 0.00075,
+    max_hold_bars: int = 96,
+) -> Dict[str, Any]:
+    """
+    Trend-Pullback Strategy (EMA50 vs EMA200 trend + CMO pullback + 2:1 R:R ATR exits).
+    """
+    if len(df) < 220:
+        return {"trades": 0, "error": "Insufficient bars"}
+
+    cmo = calculate_cmo(df)
+    ema20 = calculate_ema(df, period=20)
+    ema50 = calculate_ema(df, period=50)
+    ema200 = calculate_ema(df, period=200)
+
+    high = df["high"]
+    low = df["low"]
+    close_prev = df["close"].shift(1)
+    tr = pd.concat([high - low, (high - close_prev).abs(), (low - close_prev).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(window=14).mean()
+
+    equity = initial_equity
+    peak_equity = initial_equity
+    max_dd = 0.0
+    pnls: List[float] = []
+    pos: Dict[str, Any] | None = None
+
+    for i in range(205, len(df)):
+        row = df.iloc[i]
+        px = float(row["close"])
+        hi = float(row["high"])
+        lo = float(row["low"])
+
+        if pos is not None:
+            bars_held = i - pos["entry_idx"]
+            exit_px = None
+            if pos["side"] == "BUY":
+                if lo <= pos["sl"]:
+                    exit_px = pos["sl"]
+                elif hi >= pos["tp"]:
+                    exit_px = pos["tp"]
+            else:
+                if hi >= pos["sl"]:
+                    exit_px = pos["sl"]
+                elif lo <= pos["tp"]:
+                    exit_px = pos["tp"]
+
+            if exit_px is None and bars_held >= max_hold_bars:
+                exit_px = px
+
+            if exit_px is not None:
+                gross = (exit_px - pos["entry"]) * pos["size"] if pos["side"] == "BUY" else (pos["entry"] - exit_px) * pos["size"]
+                fees = pos["size"] * pos["entry"] * fee_roundtrip_pct
+                net = gross - fees
+                equity += net
+                pnls.append(net)
+                peak_equity = max(peak_equity, equity)
+                dd = (peak_equity - equity) / peak_equity if peak_equity > 0 else 0.0
+                max_dd = max(max_dd, dd)
+                pos = None
+            continue
+
+        cur_atr = float(atr.iloc[i] or 0.0)
+        cur_cmo = float(cmo.iloc[i] or 0.0)
+        e20 = float(ema20.iloc[i] or px)
+        e50 = float(ema50.iloc[i] or px)
+        e200 = float(ema200.iloc[i] or px)
+        if cur_atr <= 0:
+            continue
+
+        side = None
+        if e50 > e200 and px > e200 and px <= e20 and cur_cmo <= -cmo_pullback:
+            side = "BUY"
+        elif e50 < e200 and px < e200 and px >= e20 and cur_cmo >= cmo_pullback:
+            side = "SELL"
+
+        if side:
+            sl = px - (sl_atr_mult * cur_atr) if side == "BUY" else px + (sl_atr_mult * cur_atr)
+            tp = px + (tp_atr_mult * cur_atr) if side == "BUY" else px - (tp_atr_mult * cur_atr)
+            sl_dist = abs(px - sl)
+            if sl_dist > 0:
+                size = min((equity * risk_pct) / sl_dist, (equity * 5.0) / px)
+                pos = {"side": side, "entry": px, "sl": sl, "tp": tp, "size": size, "entry_idx": i}
+
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    gross_win = sum(wins)
+    gross_loss = abs(sum(losses))
+    pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    win_rate = round(len(wins) / len(pnls) * 100.0, 1) if pnls else 0.0
+    expectancy = round(sum(pnls) / len(pnls), 4) if pnls else 0.0
+    ret_pct = round(((equity - initial_equity) / initial_equity) * 100.0, 2)
+    max_dd_pct = round(max_dd * 100.0, 2)
+    return {
+        "strategy": f"trend_pullback_SL{sl_atr_mult}_TP{tp_atr_mult}_CMO{cmo_pullback}",
+        "trades": len(pnls),
+        "win_rate_pct": win_rate,
+        "profit_factor": pf,
+        "expectancy_usd": expectancy,
+        "net_return_pct": ret_pct,
+        "max_dd_pct": max_dd_pct,
+        "edge_proven": (pf > 1.3 and max_dd_pct < 10.0 and len(pnls) >= 200),
+    }
+
+
 if __name__ == "__main__":
     sym = sys.argv[1] if len(sys.argv) > 1 else "XRPUSDT"
     days = int(sys.argv[2]) if len(sys.argv) > 2 else 180
     interval = sys.argv[3] if len(sys.argv) > 3 else "15"
+    mode = sys.argv[4] if len(sys.argv) > 4 else "legacy"
     print(f"Fetching {days}d of {interval}m klines for {sym} from Bybit...")
     df = fetch_bybit_klines(sym, interval=interval, days=days)
     print(f"Loaded {len(df)} bars.")
     results = []
-    for ema_f in (True, False):
-        for cmo_lvl in (35.0, 45.0, 55.0, 65.0):
-            results.append(run_backtest(df, cmo_level=cmo_lvl, use_ema200_filter=ema_f))
+    if mode == "trend":
+        for sl_m, tp_m in ((1.5, 3.0), (2.0, 4.0), (2.0, 3.0)):
+            for cmo_p in (10.0, 20.0, 30.0):
+                results.append(run_trend_backtest(df, sl_atr_mult=sl_m, tp_atr_mult=tp_m, cmo_pullback=cmo_p))
+    else:
+        for ema_f in (True, False):
+            for cmo_lvl in (35.0, 45.0, 55.0, 65.0):
+                results.append(run_backtest(df, cmo_level=cmo_lvl, use_ema200_filter=ema_f))
     print(json.dumps(results, indent=2))
