@@ -74,7 +74,7 @@ class MultiAgentBrain:
         """Direct REST call to Google Gemini with fast model fallback, cooldowns, and error parsing."""
         key = self.google_key
         custom_model = os.getenv("GEMINI_MODEL", "").strip()
-        default_models = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-3.1-flash-lite"]
+        default_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash"]
         models = [custom_model] if custom_model else default_models
         now = time.time()
         active_models = [m for m in models if now >= self._model_cooldowns.get(m, 0.0)]

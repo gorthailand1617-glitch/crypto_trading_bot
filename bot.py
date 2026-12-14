@@ -57,6 +57,7 @@ from risk_manager import RiskManager
 from config import SAFE_TRADING_CORE, RISK_CONTROL_REGIME, BOT_VERSION, PROFIT_ALLOCATION_CONFIG, BREAKEVEN_CONFIG, MICROSTRUCTURE_CONFIG, get_regime_config
 from adaptive_brain import AdaptiveBrain
 from multi_agent_brain import MultiAgentBrain
+from strategy_engine import evaluate_entry_signal
 
 
 # Helper function for resilient numeric parsing
@@ -1753,56 +1754,30 @@ class ScalpingBot:
                 
                 is_pyramiding = True
                 
-            # Entry logic
-            decision_action = None
-            entry_side = None
-            stop_loss = 0.0
-            target1 = 0.0
-            
-            # Dynamic CMO thresholds updated by Walk-Forward Optimizer (stricter -65.0 default for XRP Long)
+            # Entry logic (shared deterministic engine with backtest.py)
             cmo_upper_thresh = self.state_manager.get("cmo_upper", 60.0)
             cmo_lower_thresh = self.state_manager.get("cmo_lower", -65.0)
-            
-            if "IMPULSE" in latest_regime:
-                # Breakout entry logic
-                if latest_regime == "IMPULSE_BULL":
-                    # Buy momentum breakout (Allowed during validated IMPULSE_BULL regime)
-                    decision_action = "BUY_BREAKOUT"
-                    entry_side = "BUY"
-                    stop_loss = close_price - (2.5 * latest_atr)
-                    target1 = close_price + (3.0 * latest_atr)
-                elif latest_regime == "IMPULSE_BEAR":
-                    # Short momentum breakout
-                    decision_action = "SELL_BREAKOUT"
-                    entry_side = "SELL"
-                    stop_loss = close_price + (2.5 * latest_atr)
-                    target1 = close_price - (3.0 * latest_atr)
-            elif latest_regime == "MEAN_REVERSION":
-                # Rebound trade logic (Tightened Filter with EMA 200 trend filter)
-                if close_price <= vwap_lower.iloc[latest_idx] and latest_cmo < cmo_lower_thresh:
-                    # STRICT RULE: Do NOT generate Long MEAN_REVERSION signals if current close price < EMA 200.
-                    # Allow Longs ONLY when price > EMA 200 OR during validated IMPULSE_BULL regime.
-                    if close_price > latest_ema200:
-                        decision_action = "BUY_REVERSION"
-                        entry_side = "BUY"
-                        stop_loss = close_price - (2.5 * latest_atr)
-                        target1 = vwap_val  # Dynamic TP target (VWAP Median Line)
-                    else:
-                        logger.info(
-                            f"🚫 [EMA 200 TREND FILTER] Blocked Long MEAN_REVERSION: Close price ({close_price:.4f}) < EMA 200 ({latest_ema200:.4f})"
-                        )
-                elif close_price >= vwap_upper.iloc[latest_idx] and latest_cmo > cmo_upper_thresh:
-                    # STRICT RULE: Do NOT generate Short MEAN_REVERSION signals if current close price > EMA 200.
-                    # Allow Shorts ONLY when price < EMA 200 OR during validated IMPULSE_BEAR regime.
-                    if close_price < latest_ema200:
-                        decision_action = "SELL_REVERSION"
-                        entry_side = "SELL"
-                        stop_loss = close_price + (2.5 * latest_atr)
-                        target1 = vwap_val  # Dynamic TP target (VWAP Median Line)
-                    else:
-                        logger.info(
-                            f"🚫 [EMA 200 TREND FILTER] Blocked Short MEAN_REVERSION: Close price ({close_price:.4f}) > EMA 200 ({latest_ema200:.4f}) [Market is Bullish, no counter-trend Short]"
-                        )
+            use_ema200 = os.getenv("USE_EMA200_FILTER", "true").lower() == "true"
+
+            sig = evaluate_entry_signal(
+                close_price=float(close_price),
+                vwap_val=float(vwap_val),
+                vwap_upper_val=float(vwap_upper.iloc[latest_idx]),
+                vwap_lower_val=float(vwap_lower.iloc[latest_idx]),
+                ema200_val=float(latest_ema200),
+                cmo_val=float(latest_cmo),
+                atr_val=float(latest_atr),
+                regime=latest_regime,
+                cmo_upper=float(cmo_upper_thresh),
+                cmo_lower=float(cmo_lower_thresh),
+                use_ema200_filter=use_ema200,
+            )
+            if sig["blocked_reason"]:
+                logger.info(sig["blocked_reason"])
+            decision_action = sig["decision_action"]
+            entry_side = sig["entry_side"]
+            stop_loss = sig["stop_loss"]
+            target1 = sig["target1"]
                     
             # Loss Cooldown Mechanism (Stop-Loss Lockout): 5 bars (15 minutes on 3m timeframe)
             tf_mins = int(self.timeframe.replace("m", "")) if "m" in self.timeframe else 3
