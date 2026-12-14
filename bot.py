@@ -708,7 +708,8 @@ class ScalpingBot:
                                 coin = signal_res.get("coin", "")
                                 if coin != getattr(self, "last_radar_coin", "") or (now - getattr(self, "last_radar_signal_time", 0)) >= 3600:
                                     logger.info(f"🎯 [BINANCE TH RADAR] Dispatched Grade-A+ signal for {coin}")
-                                    await self.send_telegram(signal_res["telegram_message"])
+                                    radar_msg = f"{signal_res['telegram_message']}\n\n{self.get_bybit_api_status_text()}"
+                                    await self.send_telegram(radar_msg)
                                     self.last_radar_signal_time = now
                                     self.last_radar_coin = coin
                 await asyncio.sleep(180)
@@ -1082,6 +1083,10 @@ class ScalpingBot:
         if getattr(self, "multi_agent_brain", None) and self.multi_agent_brain.has_ai_key:
             ai_engine = f"🟢 Active ({self.multi_agent_brain.client_type.upper()})"
 
+        if getattr(self, "api_key_days_left", None) is None:
+            await self.check_bybit_api_key_expiry(force=True)
+        api_status_line = self.get_bybit_api_status_text()
+
         status_message = (
             f"🤖 **AlphaScalp สถานะระบบ ({BOT_VERSION})**\n"
             f"━━━━━━━━━━━━━━━━━━\n"
@@ -1089,7 +1094,8 @@ class ScalpingBot:
             f"• **คู่เหรียญเป้าหมาย:** {self.symbol} ({self.timeframe})\n"
             f"• **สภา Multi-Agent AI:** {ai_engine}\n"
             f"• **คะแนนความมั่นใจ AI:** `{self.last_confidence * 100:.1f}%`\n"
-            f"• **กรอบดัชนี CMO (บน/ล่าง):** `{self.state_manager.get('cmo_upper', 60.0)}` / `{self.state_manager.get('cmo_lower', -60.0)}`\n\n"
+            f"• **กรอบดัชนี CMO (บน/ล่าง):** `{self.state_manager.get('cmo_upper', 60.0)}` / `{self.state_manager.get('cmo_lower', -60.0)}`\n"
+            f"• {api_status_line}\n\n"
             "📜 **บันทึกการตัดสินใจล่าสุด (DECISION LOGS):**\n"
             f"{formatted_logs}"
         )
@@ -1279,6 +1285,21 @@ class ScalpingBot:
             "4. รีสตาร์ทบริการ `alphascalp-bot` เพื่อให้บอทกลับมาเทรดต่ออัตโนมัติครับ"
         )
         await self.send_telegram(msg)
+
+    def get_bybit_api_status_text(self) -> str:
+        """Returns formatted Bybit API key expiration status for Telegram messages."""
+        if self.dry_run:
+            return "**Bybit API Key:** `Dry Run Mode`"
+        days = getattr(self, "api_key_days_left", None)
+        exp_at = getattr(self, "api_key_expires_at", "")
+        if days is None:
+            return "**Bybit API Key:** `กำลังตรวจสอบ...`"
+        exp_date = exp_at[:10] if exp_at else "N/A"
+        if days <= 0:
+            return f"**Bybit API Key:** `🔴 หมดอายุแล้ว ({exp_date})`"
+        if days <= 7.0:
+            return f"**Bybit API Key:** `🟡 ใกล้หมดอายุ เหลือ {days:.1f} วัน ({exp_date})`"
+        return f"**Bybit API Key:** `🟢 ปกติ เหลือ {days:.1f} วัน ({exp_date})`"
 
     async def check_bybit_api_key_expiry(self, force: bool = False) -> None:
         """
@@ -2763,6 +2784,7 @@ class ScalpingBot:
             f"• *กรอบเวลา (Timeframe):* `{self.timeframe}`\n"
             f"• *โหมดการทำงาน:* `{mode_str}`\n"
             f"• *เลเวอเรจ (Leverage):* `{self.leverage}x`\n"
+            f"• {self.get_bybit_api_status_text()}\n"
             f"• *สถานะความพร้อม:* สแกนหาจังหวะเทรดตลอด 24 ชม."
         )
         await self.send_telegram(start_msg)
