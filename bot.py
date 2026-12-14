@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+import sys
 from dotenv import load_dotenv
 
 # Force immediate load of environmental block to capture Bybit credentials
@@ -323,7 +324,7 @@ class ScalpingBot:
                         sock_read=25.0,
                         sock_connect=10.0
                     )
-                    params = {"offset": offset, "timeout": 20, "allowed_updates": '["message"]'}
+                    params = {"offset": offset, "timeout": 20, "allowed_updates": '["message", "callback_query"]'}
                     async with session.get(url, params=params, timeout=timeout_settings) as response:
                         if response.status == 200:
                             data = await response.json()
@@ -376,8 +377,60 @@ class ScalpingBot:
         except Exception:
             return None
 
+    async def handle_telegram_callback(self, callback: dict) -> None:
+        """Handle interactive inline button clicks from Telegram (e.g. 4-week review)."""
+        cb_id = callback.get("id")
+        data = str(callback.get("data", "")).strip()
+        msg = callback.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        if not chat_id:
+            return
+        if not await self.security_check(chat_id):
+            return
+
+        # Acknowledge button press immediately
+        try:
+            ack_url = f"https://api.telegram.org/bot{self.telegram_token}/answerCallbackQuery"
+            async with aiohttp.ClientSession() as session:
+                await session.post(ack_url, json={"callback_query_id": cb_id}, timeout=8)
+        except Exception:
+            pass
+
+        if data == "review_go_live":
+            env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+            try:
+                lines = []
+                if os.path.exists(env_path):
+                    with open(env_path, "r", encoding="utf-8") as f:
+                        lines = f.read().splitlines()
+                new_lines = [l for l in lines if not l.startswith("DRY_RUN=")]
+                new_lines.append("DRY_RUN=false")
+                with open(env_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n".join(new_lines) + "\n")
+                self.dry_run = False
+                self.state_manager.set("dry_run", False)
+                await self.reply_to_telegram(
+                    chat_id,
+                    "🚀 *ยืนยันการเปิดเทรดเงินจริง (Live Trading) เรียบร้อยแล้ว!*\n"
+                    "• ระบบอัปเดต `DRY_RUN=false` ใน `.env` แล้ว และกำลังรีสตาร์ทเพื่อเชื่อมต่อเงินจริงบน Bybit ครับ"
+                )
+                import subprocess
+                subprocess.Popen(["sudo", "systemctl", "restart", "alphascalp-bot"])
+            except Exception as e:
+                await self.reply_to_telegram(chat_id, f"❌ ไม่สามารถสลับเป็น Live Mode ได้: `{e}`")
+        elif data == "review_continue_paper":
+            await self.reply_to_telegram(
+                chat_id,
+                "🧪 *รับทราบครับ! ทดสอบระบบต่อใน Paper Mode (`DRY_RUN=true`)*\n"
+                "• บอทจะเก็บสถิติ Donchian 4h และ Shadow Mode ต่อไปอย่างปลอดภัยครับ (พิมพ์ `/review` เพื่อเรียกดูผลและปุ่มเลือกได้ทุกเมื่อ)"
+            )
+
     async def handle_telegram_update(self, update: dict) -> None:
-        """Parses and routes commands from updates with flexible tokenization and logging."""
+        """Parses and routes commands and callback queries from Telegram updates."""
+        if "callback_query" in update:
+            await self.handle_telegram_callback(update["callback_query"])
+            return
+
         message = update.get("message") or update.get("edited_message")
         if not message:
             return
@@ -489,6 +542,9 @@ class ScalpingBot:
             await self.cmd_radar(chat_id, sub_arg)
         elif command in ["/capabilities", "/about", "/features"]:
             await self.reply_to_telegram(chat_id, self.get_capabilities_report())
+        elif command in ["/review", "/review4w"]:
+            import subprocess
+            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "watchdog.py"), "--review-4w"])
         else:
             await self.reply_to_telegram(chat_id, f"❓ ไม่รู้จักคำสั่ง `{command}` ครับ พิมพ์ **/help** เพื่อดูรายการคำสั่งทั้งหมด")
 

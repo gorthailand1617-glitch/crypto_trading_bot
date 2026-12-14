@@ -21,16 +21,19 @@ DB_PATH = BASE_DIR / "trades.db"
 ALERT_STATE_FILE = Path("/tmp/alphascalp_watchdog_state.json")
 
 
-def send_telegram(text: str) -> bool:
+def send_telegram(text: str, reply_markup: dict | None = None) -> bool:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("Missing TELEGRAM_TOKEN or TELEGRAM_CHAT_ID")
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = json.dumps({
+    body: dict = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
         "parse_mode": "Markdown",
-    }).encode("utf-8")
+    }
+    if reply_markup:
+        body["reply_markup"] = reply_markup
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -154,15 +157,63 @@ def run_heartbeat() -> None:
     print(f"Heartbeat sent: {ok}")
 
 
+def run_review_4w() -> None:
+    """Send 4-week performance summary with interactive Go-Live / Continue-Paper buttons."""
+    closed_pnls: list[float] = []
+    shadow_count = 0
+    ticks_count = 0
+    if DB_PATH.exists():
+        try:
+            conn = sqlite3.connect(str(DB_PATH))
+            rows = conn.execute("SELECT pnl FROM trades WHERE type NOT LIKE 'ENTRY%'").fetchall()
+            closed_pnls = [float(r[0] or 0.0) for r in rows]
+            shadow_count = conn.execute("SELECT COUNT(*) FROM agent_signals").fetchone()[0]
+            ticks_count = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+            conn.close()
+        except Exception:
+            pass
+
+    total_trades = len(closed_pnls)
+    wins = [p for p in closed_pnls if p > 0]
+    losses = [p for p in closed_pnls if p < 0]
+    win_rate = (len(wins) / total_trades * 100.0) if total_trades else 0.0
+    net_pnl = sum(closed_pnls)
+    gross_win = sum(wins)
+    gross_loss = abs(sum(losses))
+    pf = (gross_win / gross_loss) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+
+    msg = (
+        f"📊 *[ครบกำหนด 4 สัปดาห์: รายงานผล AlphaScalp Donchian 4H]*\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• *จำนวนไม้ที่ปิดแล้ว (Paper):* `{total_trades}` ไม้ (ชนะ `{len(wins)}` / แพ้ `{len(losses)}`)\n"
+        f"• *Win Rate:* `{win_rate:.1f}%`\n"
+        f"• *Profit Factor:* `{pf:.2f}`\n"
+        f"• *Net PnL จำลอง:* `{net_pnl:+.4f} USDT`\n"
+        f"• *Shadow AI Signals:* `{shadow_count}` | *Ticks:* `{ticks_count}`\n\n"
+        f"👇 *กรุณากดเลือกการดำเนินการต่อได้เลยครับ:*"
+    )
+    buttons = {
+        "inline_keyboard": [
+            [{"text": "🚀 เปิดเทรดเงินจริง (Live Trading)", "callback_data": "review_go_live"}],
+            [{"text": "🧪 ทดสอบระบบต่อ (Paper Mode)", "callback_data": "review_continue_paper"}],
+        ]
+    }
+    ok = send_telegram(msg, reply_markup=buttons)
+    print(f"4-week review sent: {ok}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AlphaScalp Watchdog & Heartbeat")
     parser.add_argument("--check", action="store_true", help="Check service health and restart/alert if down")
     parser.add_argument("--heartbeat", action="store_true", help="Send periodic heartbeat summary to Telegram")
+    parser.add_argument("--review-4w", action="store_true", help="Send 4-week review with Go-Live/Continue buttons")
     args = parser.parse_args()
 
     if args.check:
         run_check()
     if args.heartbeat:
         run_heartbeat()
-    if not args.check and not args.heartbeat:
+    if args.review_4w:
+        run_review_4w()
+    if not args.check and not args.heartbeat and not args.review_4w:
         parser.print_help()
