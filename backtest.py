@@ -68,6 +68,7 @@ def run_backtest(
     cmo = calculate_cmo(df)
     vwap, vwap_upper, vwap_lower = calculate_vwap_bands(df)
     tii = calculate_tii(df)
+    regimes = classify_market_regime(df)
     ema200 = calculate_ema(df, period=200)
 
     high = df["high"]
@@ -127,7 +128,7 @@ def run_backtest(
         if cur_atr <= 0:
             continue
 
-        regime = classify_market_regime(px, cur_vwap, cur_v_up, cur_v_lo, cur_tii)
+        regime = str(regimes.iloc[i])
         sig = evaluate_entry_signal(
             close_price=px,
             vwap_val=cur_vwap,
