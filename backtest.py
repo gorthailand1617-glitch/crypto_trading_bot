@@ -65,9 +65,9 @@ def run_backtest(
     if len(df) < 220:
         return {"trades": 0, "error": "Insufficient bars"}
 
-    cmo = calculate_cmo(df, period=14)
-    vwap, vwap_upper, vwap_lower = calculate_vwap_bands(df, period=14)
-    tii = calculate_tii(df, period=30)
+    cmo = calculate_cmo(df)
+    vwap, vwap_upper, vwap_lower = calculate_vwap_bands(df)
+    tii = calculate_tii(df)
     ema200 = calculate_ema(df, period=200)
 
     high = df["high"]
