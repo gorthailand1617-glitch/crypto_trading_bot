@@ -57,7 +57,7 @@ from risk_manager import RiskManager
 from config import SAFE_TRADING_CORE, RISK_CONTROL_REGIME, BOT_VERSION, PROFIT_ALLOCATION_CONFIG, BREAKEVEN_CONFIG, MICROSTRUCTURE_CONFIG, get_regime_config
 from adaptive_brain import AdaptiveBrain
 from multi_agent_brain import MultiAgentBrain
-from strategy_engine import evaluate_entry_signal
+from strategy_engine import evaluate_donchian_signal, evaluate_entry_signal, parse_timeframe_minutes
 
 
 # Helper function for resilient numeric parsing
@@ -1755,23 +1755,38 @@ class ScalpingBot:
                 is_pyramiding = True
                 
             # Entry logic (shared deterministic engine with backtest.py)
-            cmo_upper_thresh = self.state_manager.get("cmo_upper", 60.0)
-            cmo_lower_thresh = self.state_manager.get("cmo_lower", -65.0)
-            use_ema200 = os.getenv("USE_EMA200_FILTER", "true").lower() == "true"
+            strategy_mode = os.getenv("STRATEGY_MODE", "legacy").strip().lower()
+            if strategy_mode == "donchian":
+                donchian_n = int(os.getenv("DONCHIAN_N", "20"))
+                trail_atr_mult = float(os.getenv("TRAIL_ATR_MULT", "3.0"))
+                dc_high_val = float(high.shift(1).rolling(window=donchian_n).max().iloc[latest_idx])
+                dc_low_val = float(low.shift(1).rolling(window=donchian_n).min().iloc[latest_idx])
+                sig = evaluate_donchian_signal(
+                    close_price=float(close_price),
+                    dc_high_val=dc_high_val,
+                    dc_low_val=dc_low_val,
+                    ema200_val=float(latest_ema200),
+                    atr_val=float(latest_atr),
+                    trail_atr_mult=trail_atr_mult,
+                )
+            else:
+                cmo_upper_thresh = self.state_manager.get("cmo_upper", 60.0)
+                cmo_lower_thresh = self.state_manager.get("cmo_lower", -65.0)
+                use_ema200 = os.getenv("USE_EMA200_FILTER", "true").lower() == "true"
 
-            sig = evaluate_entry_signal(
-                close_price=float(close_price),
-                vwap_val=float(vwap_val),
-                vwap_upper_val=float(vwap_upper.iloc[latest_idx]),
-                vwap_lower_val=float(vwap_lower.iloc[latest_idx]),
-                ema200_val=float(latest_ema200),
-                cmo_val=float(latest_cmo),
-                atr_val=float(latest_atr),
-                regime=latest_regime,
-                cmo_upper=float(cmo_upper_thresh),
-                cmo_lower=float(cmo_lower_thresh),
-                use_ema200_filter=use_ema200,
-            )
+                sig = evaluate_entry_signal(
+                    close_price=float(close_price),
+                    vwap_val=float(vwap_val),
+                    vwap_upper_val=float(vwap_upper.iloc[latest_idx]),
+                    vwap_lower_val=float(vwap_lower.iloc[latest_idx]),
+                    ema200_val=float(latest_ema200),
+                    cmo_val=float(latest_cmo),
+                    atr_val=float(latest_atr),
+                    regime=latest_regime,
+                    cmo_upper=float(cmo_upper_thresh),
+                    cmo_lower=float(cmo_lower_thresh),
+                    use_ema200_filter=use_ema200,
+                )
             if sig["blocked_reason"]:
                 logger.info(sig["blocked_reason"])
             decision_action = sig["decision_action"]
@@ -1779,8 +1794,8 @@ class ScalpingBot:
             stop_loss = sig["stop_loss"]
             target1 = sig["target1"]
                     
-            # Loss Cooldown Mechanism (Stop-Loss Lockout): 5 bars (15 minutes on 3m timeframe)
-            tf_mins = int(self.timeframe.replace("m", "")) if "m" in self.timeframe else 3
+            # Loss Cooldown Mechanism (Stop-Loss Lockout): 5 bars
+            tf_mins = parse_timeframe_minutes(self.timeframe)
             cooldown_seconds = 5 * tf_mins * 60
             if entry_side == "BUY" and self.state_manager.is_long_cooldown_active(cooldown_seconds=cooldown_seconds):
                 logger.info(f"⏳ [LOSS COOLDOWN LOCKOUT] Long signal ({decision_action}) blocked: 5-bar ({tf_mins * 5} min) lockout active after previous Long loss.")
@@ -2612,7 +2627,7 @@ class ScalpingBot:
 
     async def trading_loop(self) -> None:
         """Loop tracking precise candle closures dynamically."""
-        tf_mins = int(self.timeframe.replace("m", ""))
+        tf_mins = parse_timeframe_minutes(self.timeframe)
         period_seconds = tf_mins * 60
         
         while True:

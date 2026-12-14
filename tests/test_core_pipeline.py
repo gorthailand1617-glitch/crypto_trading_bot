@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from strategy_engine import evaluate_entry_signal
+from strategy_engine import evaluate_donchian_signal, evaluate_entry_signal, parse_timeframe_minutes
 from risk_manager import RiskManager
 from agents.schemas import validate_agent_output, validate_synthesizer_output
 from agents.data_collectors import DataCollectorSuite
@@ -11,6 +11,15 @@ from evaluator import evaluate_agents
 
 
 class TestCorePipeline(unittest.TestCase):
+    def test_donchian_and_timeframe_parser(self):
+        self.assertEqual(parse_timeframe_minutes("4h"), 240)
+        self.assertEqual(parse_timeframe_minutes("15m"), 15)
+        long_sig = evaluate_donchian_signal(1.05, dc_high_val=1.02, dc_low_val=0.95, ema200_val=0.98, atr_val=0.01, trail_atr_mult=3.0)
+        self.assertEqual(long_sig["entry_side"], "BUY")
+        self.assertAlmostEqual(long_sig["stop_loss"], 1.02, places=4)
+        blocked = evaluate_donchian_signal(1.05, dc_high_val=1.02, dc_low_val=0.95, ema200_val=1.10, atr_val=0.01)
+        self.assertIsNone(blocked["entry_side"])
+
     def test_strategy_ema200_blocks_and_allows(self):
         blocked = evaluate_entry_signal(
             close_price=0.777, vwap_val=0.785, vwap_upper_val=0.79, vwap_lower_val=0.78,
